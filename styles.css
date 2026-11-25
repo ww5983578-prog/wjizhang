@@ -1002,9 +1002,13 @@ svg {
 .record-main {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
 }
 
 .record-name {
+  display: block;
+  width: 100%;
+  max-width: 100%;
   overflow: hidden;
   margin: 0;
   color: var(--ink);

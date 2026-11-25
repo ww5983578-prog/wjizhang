@@ -8,7 +8,7 @@
   const STORAGE_KEY = "niuzhangben.ledger.v1"; // legacy key: keep existing local data
   const ASSISTANT_PREF_KEY = "wjizhang.assistant.hidden.v1";
   const AI_CONFIG_KEY = "wjizhang.ai.v1";
-  const APP_VERSION = "1.7.1";
+  const APP_VERSION = "1.7.2";
   const MAX_AMOUNT = 99999999;
   const MAX_QTY = 999;
   const MAX_PHOTOS = 6;
