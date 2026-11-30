@@ -3163,6 +3163,69 @@ body.no-scroll .assistant-dock {
   object-fit: cover;
 }
 
+.assistant-image-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  width: min(250px, 100%);
+  margin-bottom: 6px;
+}
+
+.assistant-image-grid img {
+  display: block;
+  width: 100%;
+  height: 82px;
+  border: 1px solid rgba(20, 25, 19, 0.08);
+  border-radius: 8px;
+  object-fit: cover;
+}
+
+.batch-confirm-list {
+  display: grid;
+  gap: 7px;
+  max-height: 280px;
+  margin-top: 4px;
+  overflow-y: auto;
+}
+
+.batch-confirm-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  text-align: left;
+}
+
+.batch-confirm-item img {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 7px;
+  object-fit: cover;
+}
+
+.batch-confirm-item div {
+  min-width: 0;
+}
+
+.batch-confirm-item b {
+  display: block;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-confirm-item span {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 8.5px;
+}
+
 .assistant-composer:focus-within {
   border-color: var(--ink);
   background: #fff;

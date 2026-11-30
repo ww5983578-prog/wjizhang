@@ -8,10 +8,11 @@
   const STORAGE_KEY = "niuzhangben.ledger.v1"; // legacy key: keep existing local data
   const ASSISTANT_PREF_KEY = "wjizhang.assistant.hidden.v1";
   const AI_CONFIG_KEY = "wjizhang.ai.v1";
-  const APP_VERSION = "1.7.2";
+  const APP_VERSION = "1.8.0";
   const MAX_AMOUNT = 99999999;
   const MAX_QTY = 999;
   const MAX_PHOTOS = 6;
+  const MAX_BATCH_IMAGES = 12;
   const MAX_PHOTO_INPUT_BYTES = 20 * 1024 * 1024;
   const MAX_PHOTO_DIMENSION = 1600;
   const MAX_BACKUP_BYTES = 120 * 1024 * 1024;
@@ -483,15 +484,6 @@
       reader.onerror = () => reject(reader.error || new Error("Could not read photo"));
       reader.readAsDataURL(blob);
     });
-  }
-
-  async function dataUrlToBlob(dataUrl) {
-    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) {
-      throw new Error("Invalid image data");
-    }
-    const response = await fetch(dataUrl);
-    if (!response.ok) throw new Error("Could not decode image data");
-    return response.blob();
   }
 
   async function requestPersistentStorage() {
@@ -1723,6 +1715,294 @@ JSON 字段：
       { maxTokens: 900, temperature: 0.1, timeoutMs: 60000, thinking: "disabled" },
     );
     return normalizeAiEntry(parseAiEntryJson(content));
+  }
+
+  function parseAiBatchJson(text, count) {
+    let value = String(text || "").trim();
+    value = value.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+    let parsed;
+    const arrayStart = value.indexOf("[");
+    const objectStart = value.indexOf("{");
+    if (arrayStart >= 0 && (objectStart < 0 || arrayStart < objectStart)) {
+      const end = value.lastIndexOf("]");
+      if (end <= arrayStart) throw new Error("AI batch JSON is incomplete");
+      parsed = JSON.parse(value.slice(arrayStart, end + 1));
+    } else {
+      const start = objectStart;
+      const end = value.lastIndexOf("}");
+      if (start < 0 || end <= start) throw new Error("AI batch JSON is incomplete");
+      parsed = JSON.parse(value.slice(start, end + 1));
+      if (Array.isArray(parsed.items)) parsed = parsed.items;
+      else if (count === 1) parsed = [parsed];
+      else throw new Error("AI batch JSON is not an array");
+    }
+    if (!Array.isArray(parsed)) throw new Error("AI batch JSON is not an array");
+    if (parsed.length < count) {
+      const error = new Error("AI only returned " + parsed.length + " of " + count + " items");
+      error.code = "batch_count";
+      throw error;
+    }
+    return parsed.slice(0, count).map(normalizeAiEntry);
+  }
+
+  async function requestAiImageBatch(dataUrls) {
+    if (!aiReady()) throw new Error("AI is not configured");
+    if (/deepseek-v4-pro/i.test(aiConfig.model)) {
+      const error = new Error("DeepSeek v4-pro 不支持识图，请把模型改成 deepseek-flash");
+      error.code = "vision_model";
+      throw error;
+    }
+    const count = dataUrls.length;
+    const prompt = `共有 ${count} 张图片，按输入顺序编号 1 到 ${count}。请逐张识别，输出一个长度为 ${count} 的 JSON 数组；第 1 项对应第 1 张图，第 2 项对应第 2 张图，顺序不能乱。不要 Markdown，不要解释。
+数组每一项的字段：
+{"name":"商品简称","cost":数字或null,"revenue":数字或null,"fees":数字,"rebate":数字,"qty":整数,"status":"stock或sold","date":"YYYY-MM-DD或null","note":"简短备注","confidence":"high/medium/low","summary":"一句话"}
+规则：
+1. name 优先取“数量 ×1, 规格”里的规格，保留品牌、型号、颜色，最多 30 字；不要取店铺名、状态栏、订单编号。
+2. cost 取拿货成本/实付/合计；不要取优惠金额、原价或划线价。如果只看到卖价，cost 填 null。
+3. status：采购、待收货、在售、库存填 stock；卖出、成交、已售填 sold。
+4. revenue 取卖出收入/成交价；没有就 null。fees 是手续费/运费，没有就 0。rebate 是平台返利/补贴，没有就 0。
+5. date 只有截图里明确出现的日期才填，否则 null。note 可以写平台、订单号或颜色，最多 100 字。
+6. 不确定的数字填 null 或 0，绝对不要猜。`;
+    const content = await callAiApi(
+      aiConfig,
+      [
+        {
+          role: "system",
+          content:
+            "你是一个严谨的商品订单 OCR 助手。只提取图片中明确可见的信息，严格按图片顺序输出合法 JSON 数组。",
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            ...dataUrls.map((dataUrl) => ({
+              type: "image_url",
+              image_url: { url: dataUrl, detail: "high" },
+            })),
+          ],
+        },
+      ],
+      {
+        maxTokens: Math.min(8000, 600 + count * 500),
+        temperature: 0.1,
+        timeoutMs: 120000,
+        thinking: "disabled",
+      },
+    );
+    return parseAiBatchJson(content, count);
+  }
+
+  function assistantBatchReply(entries, dataUrls) {
+    const items = entries
+      .map((entry, index) => ({ entry, imageDataUrl: dataUrls[index] }))
+      .filter(
+        (item) =>
+          item.entry.name ||
+          item.entry.cost !== null ||
+          item.entry.revenue !== null,
+      );    if (!items.length) {
+      return {
+        text: "这批图我没看清商品名和金额。换几张更清晰、能同时看到商品和合计金额的截图再试。",
+        actions: [],
+        source: "ai",
+      };
+    }
+    const lines = items.map((item, index) => {
+      const entry = item.entry;
+      const status = entry.status === "sold" ? "已售" : "在售";
+      const cost = entry.cost !== null ? formatMoney(entry.cost) : "未识别成本";
+      return `${index + 1}. ${entry.name || "未识别商品"} · ${status} · ${cost}`;
+    });
+    const missing = entries.length - items.length;
+    return {
+      text: `我按顺序看了这 ${entries.length} 张图，整理出 ${items.length} 笔：\n${lines.join("\n")}${missing ? `\n有 ${missing} 张没识别完整，已跳过。` : ""}\n\n点下面的按钮确认；每笔原图都会一起放进备注图片。`,
+      actions: [
+        {
+          label: `批量核对入账（${items.length} 笔）`,
+          type: "batch",
+          items,
+        },
+      ],
+      source: "ai",
+    };
+  }
+
+  async function handleAssistantImages(files) {
+    const list = Array.from(files || []).filter((file) =>
+      String(file.type || "").startsWith("image/"),
+    );
+    if (!list.length) {
+      showToast("请选择图片文件", "error");
+      return;
+    }
+    if (list.length === 1) {
+      await handleAssistantImage(list[0]);
+      return;
+    }
+    if (!aiReady()) {
+      showToast("先在「我的 → AI 助手」配置并启用 AI，再发图", "error");
+      return;
+    }
+    const selected = list.slice(0, MAX_BATCH_IMAGES);
+    if (list.length > MAX_BATCH_IMAGES) {
+      showToast(`一次最多识别 ${MAX_BATCH_IMAGES} 张，已取前 ${MAX_BATCH_IMAGES} 张`);
+    }
+    const requestId = ++assistant.aiRequestSeq;
+    assistant.typing = true;
+    renderAssistantMessages();
+    try {
+      const dataUrls = [];
+      for (const file of selected) {
+        dataUrls.push(await prepareAiImage(file));
+      }
+      if (requestId !== assistant.aiRequestSeq) return;
+      assistant.messages.push({
+        id: `a${++assistant.seq}`,
+        role: "user",
+        text: `帮我识别这 ${selected.length} 张图，批量记账`,
+        images: dataUrls,
+      });
+      renderAssistantMessages();
+
+      const entries = await requestAiImageBatch(dataUrls);
+      if (requestId !== assistant.aiRequestSeq) return;
+      assistant.typing = false;
+      const reply = assistantBatchReply(entries, dataUrls);
+      assistant.messages.push({
+        id: `a${++assistant.seq}`,
+        role: "assistant",
+        text: reply.text,
+        actions: reply.actions,
+        source: "ai",
+      });
+      if (!assistantLayer.hidden) renderAssistantMessages();
+    } catch (error) {
+      if (requestId !== assistant.aiRequestSeq) return;
+      assistant.typing = false;
+      const message =
+        error && error.code === "vision_model"
+          ? error.message
+          : error && error.code === "batch_count"
+            ? "AI 没有按顺序整理出全部图片，批量识图没有完成。可以少选几张再试。"
+            : error && /JSON|batch/i.test(error.message || "")
+              ? "AI 看懂了图，但没整理成批量入账数据。换几张更清晰的截图再试。"
+              : `${aiErrorMessage(error)}\n\n批量识图没有完成，换批图或检查 AI 设置后再试。`;
+      assistant.messages.push({
+        id: `a${++assistant.seq}`,
+        role: "assistant",
+        text: message,
+        actions: [],
+        source: "local",
+      });
+      if (!assistantLayer.hidden) renderAssistantMessages();
+    }
+  }
+
+  async function confirmBatchEntries(items) {
+    const valid = (items || []).filter((item) => item.entry && item.entry.name);
+    if (!valid.length) {
+      showToast("没有可入账的商品", "error");
+      return;
+    }
+    const list = valid
+      .map((item) => {
+        const entry = item.entry;
+        const status = entry.status === "sold" ? "已售" : "在售";
+        const cost = entry.cost !== null ? formatMoney(entry.cost) : "成本未识别";
+        return `<div class="batch-confirm-item">
+          <img src="${esc(item.imageDataUrl)}" alt="">
+          <div><b>${esc(entry.name)}</b><span>${status} · ${cost}</span></div>
+        </div>`;
+      })
+      .join("");
+    const confirmed = await openModal({
+      title: `批量入账 ${valid.length} 笔？`,
+      message: "每笔会带上对应的原图作为备注图片；入账后仍可在账本里修改。",
+      extraHtml: `<div class="batch-confirm-list">${list}</div>`,
+      confirmText: "全部入账",
+      icon: "check",
+    });
+    if (!confirmed) return;
+    await saveBatchEntries(valid);
+  }
+
+  async function saveBatchEntries(items) {
+    requestPersistentStorage();
+    const valid = items.filter((item) => item.entry && item.entry.name);
+    if (!valid.length) return;
+    const now = new Date().toISOString();
+    const previous = records.slice();
+    const created = [];
+    const createdPhotoIds = [];
+    let photoFailures = 0;
+    try {
+      for (const item of valid) {
+        const entry = item.entry;
+        let photoMeta = null;
+        if (item.imageDataUrl) {
+          try {
+            const blob = dataUrlToBlob(item.imageDataUrl);
+            const file = new File([blob], "AI识图-订单.jpg", {
+              type: blob.type || "image/jpeg",
+            });
+            photoMeta = await addPhotoFile(file);
+            createdPhotoIds.push(photoMeta.id);
+          } catch (error) {
+            photoFailures += 1;
+            console.warn("Could not save batch image", error);
+          }
+        }
+        const record = normalizeRecord({
+          id: uid(),
+          name: entry.name,
+          category: inferEntryCategory(entry.name),
+          status: entry.status,
+          qty: entry.qty,
+          cost: entry.cost !== null ? entry.cost : 0,
+          rebate: entry.rebate || 0,
+          revenue:
+            entry.status === "sold" && entry.revenue !== null
+              ? entry.revenue
+              : 0,
+          fees: entry.fees || 0,
+          date: entry.date || todayISO(),
+          note: entry.note,
+          photos: photoMeta ? [photoMeta] : [],
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (!record) {
+          if (photoMeta) {
+            await deletePhotoBlobs([photoMeta.id]);
+            const index = createdPhotoIds.indexOf(photoMeta.id);
+            if (index >= 0) createdPhotoIds.splice(index, 1);
+          }
+          continue;
+        }
+        created.push(record);
+      }
+      if (!created.length) {
+        await deletePhotoBlobs(createdPhotoIds);
+        showToast("没有可入账的商品", "error");
+        return;
+      }
+      records = [...created, ...records];
+      if (!saveRecords()) {
+        records = previous;
+        await deletePhotoBlobs(createdPhotoIds);
+        showToast("批量入账失败，请检查浏览器存储空间", "error");
+        return;
+      }
+      renderApp();
+      showToast(
+        `已批量入账 ${created.length} 笔${photoFailures ? ` · ${photoFailures} 张原图没加上` : ""}`,
+      );
+    } catch (error) {
+      records = previous;
+      await deletePhotoBlobs(createdPhotoIds).catch(() => {});
+      console.error("Batch save failed", error);
+      showToast("批量入账没有完成，请再试一次", "error");
+    }
   }
 
   function dataUrlToBlob(dataUrl) {
@@ -3328,11 +3608,22 @@ JSON 字段：
 
   function assistantMessageMarkup(message, isLatest = false) {
     if (message.role === "user") {
+      const singleImage = message.image
+        ? `<img class="assistant-msg-image" src="${esc(message.image)}" alt="待识别图片">`
+        : "";
+      const imageGrid =
+        Array.isArray(message.images) && message.images.length
+          ? `<div class="assistant-image-grid">${message.images
+              .map(
+                (src, index) =>
+                  `<img src="${esc(src)}" alt="待识别图片 ${index + 1}">`,
+              )
+              .join("")}</div>`
+          : "";
       return `<div class="assistant-msg is-user">
         <div class="assistant-bubble-wrap">
           <div class="assistant-bubble">
-            ${message.image ? `<img class="assistant-msg-image" src="${esc(message.image)}" alt="待识别图片">` : ""}
-            ${esc(message.text)}
+            ${imageGrid}${singleImage}${esc(message.text)}
           </div>
         </div>
       </div>`;
@@ -3405,11 +3696,11 @@ JSON 字段：
         </div>
         <form class="assistant-composer" id="assistantForm" novalidate>
           <button class="assistant-image-btn" type="button" data-assistant-image aria-label="选择订单截图交给 AI 记账" title="发订单截图，AI 识别后帮你填单（图片会发送给 AI）">${ICONS.image}</button>
-          <input id="assistantImageInput" type="file" accept="image/*" hidden>
+          <input id="assistantImageInput" type="file" accept="image/*" multiple hidden>
           <input id="assistantInput" type="text" maxlength="200" autocomplete="off" enterkeyhint="send" placeholder="问奶娃：本月赚了多少？" aria-label="对奶娃说">
           <button class="assistant-send" id="assistantSend" type="submit" aria-label="发送">${ICONS.send}</button>
         </form>
-        <p class="assistant-image-note">发图会用 AI 识别，原图会一起放进这笔账的备注图片，核对后再保存。</p>
+        <p class="assistant-image-note">可一次选多张（最多 ${MAX_BATCH_IMAGES} 张）；AI 识别后先生成待确认单，原图会一起放进备注图片。</p>
       </div>`;
   }
 
@@ -3975,6 +4266,11 @@ JSON 字段：
         }
       } else if (action.type === "navigate") {
         navigate(action.route || "home");
+      } else if (action.type === "batch") {
+        confirmBatchEntries(action.items || []).catch((error) => {
+          console.error("Batch confirmation failed", error);
+          showToast("批量入账没有打开，请再试一次", "error");
+        });
       }
     }, closeDelay);
   }
@@ -4034,9 +4330,9 @@ JSON 字段：
 
     assistantLayer.addEventListener("change", (event) => {
       if (event.target.id !== "assistantImageInput") return;
-      const file = event.target.files && event.target.files[0];
+      const files = Array.from(event.target.files || []);
       event.target.value = "";
-      if (file) handleAssistantImage(file);
+      if (files.length) handleAssistantImages(files);
     });
   }
 
@@ -4305,7 +4601,7 @@ JSON 字段：
     openModal({
       title: "w记账怎么用",
       message: "一分钟看懂，之后照着记就行。",
-      extraHtml: `<b>记一单</b><br>已卖出：填拿货成本和卖出收入，利润自动算。<br><br><b>先入库</b><br>只记成本；卖出时在首页库存卡，或账本页在售行右侧点“卖出”，补上收入即可。<br><br><b>京东拿货价</b><br>复制京东订单详情，点单子里的「JD 识别」，自动填商品名、实付价、数量和订单号；剪贴板被限制时会自动出现粘贴框。普通京东买家没有官方订单 API，这是本机文字解析，不上传。<br><br><b>平台返利</b><br>返利会从拿货成本里扣，利润自动加回来；返利不能大于拿货成本。<br><br><b>AI 助手</b><br>在「我的 → AI 助手」填 OpenAI 兼容接口、模型和 Key 后可接外部 AI；自由分析走 AI，查账/记账仍用本地奶娃。DeepSeek 用 deepseek-flash，支持在奶娃里点「发图记账」识别订单截图，识别后先生成待确认单子，原图会一起放进备注图片，核对再保存。Key 只存本机，不进备份；启用后提问/发图会把账本摘要或图片发到该接口。<br><br><b>备注图片</b><br>备注下面可以加收据、聊天记录或实物图，最多 6 张；图片压缩后存在本机，导出 JSON 备份会一起打包。<br><br><b>统计规则</b><br>只算已卖出的账目：利润 = 卖出收入 − 成本 − 其他费用 + 平台返利。在售库存只算返利后成本，不计利润。<br><br><b>数据在哪</b><br>账目和图片都在本机浏览器，不上传。换手机或清理浏览器前，先导出 JSON 备份。`,
+      extraHtml: `<b>记一单</b><br>已卖出：填拿货成本和卖出收入，利润自动算。<br><br><b>先入库</b><br>只记成本；卖出时在首页库存卡，或账本页在售行右侧点“卖出”，补上收入即可。<br><br><b>京东拿货价</b><br>复制京东订单详情，点单子里的「JD 识别」，自动填商品名、实付价、数量和订单号；剪贴板被限制时会自动出现粘贴框。普通京东买家没有官方订单 API，这是本机文字解析，不上传。<br><br><b>平台返利</b><br>返利会从拿货成本里扣，利润自动加回来；返利不能大于拿货成本。<br><br><b>AI 助手</b><br>在「我的 → AI 助手」填 OpenAI 兼容接口、模型和 Key 后可接外部 AI；自由分析走 AI，查账/记账仍用本地奶娃。DeepSeek 用 deepseek-flash，支持在奶娃里点「发图记账」一次选多张订单截图，批量识别后统一核对入账，每笔原图都会放进备注图片。Key 只存本机，不进备份；启用后提问/发图会把账本摘要或图片发到该接口。<br><br><b>备注图片</b><br>备注下面可以加收据、聊天记录或实物图，最多 6 张；图片压缩后存在本机，导出 JSON 备份会一起打包。<br><br><b>统计规则</b><br>只算已卖出的账目：利润 = 卖出收入 − 成本 − 其他费用 + 平台返利。在售库存只算返利后成本，不计利润。<br><br><b>数据在哪</b><br>账目和图片都在本机浏览器，不上传。换手机或清理浏览器前，先导出 JSON 备份。`,
       confirmText: "知道了",
       single: true,
       icon: "info",
